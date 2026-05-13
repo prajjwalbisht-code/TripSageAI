@@ -221,27 +221,6 @@ export const POST = async (req: NextRequest, routeContext: RouteParamsContext) =
     return errorResponse({ error: "not_found", reason: "Not found", status: 404 });
   }
 
-  // Debug: Check if OPENAI_API_KEY is loaded
-  const openaiKey = getServerEnvVarWithFallback("OPENAI_API_KEY", undefined);
-  console.log(
-    "[DEBUG] OPENAI_API_KEY loaded:",
-    openaiKey
-      ? `YES (length: ${openaiKey.length}, starts with: ${openaiKey.substring(0, 10)}...)`
-      : "NO"
-  );
-
-  // Also check other potential keys
-  const anthropicKey = getServerEnvVarWithFallback("ANTHROPIC_API_KEY", undefined);
-  const gatewayKey = getServerEnvVarWithFallback("AI_GATEWAY_API_KEY", undefined);
-  console.log(
-    "[DEBUG] ANTHROPIC_API_KEY:",
-    anthropicKey ? `YES (length: ${anthropicKey.length})` : "NO"
-  );
-  console.log(
-    "[DEBUG] AI_GATEWAY_API_KEY:",
-    gatewayKey ? `YES (length: ${gatewayKey.length})` : "NO"
-  );
-
   console.log("[DEBUG] About to call guardedPOST");
   try {
     const result = await guardedPOST(req, routeContext);
