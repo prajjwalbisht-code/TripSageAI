@@ -189,7 +189,10 @@ export function ItineraryCard({ data, className }: ItineraryCardProps) {
         )}
       </CardHeader>
       <CardContent className="divide-y p-0">
-        {/* Flights, Accommodation, Food & dining – same UI as "Where to stay" hotel block, always shown */}
+        {validDays.map((day) => (
+          <DaySection key={day.dayNumber} day={day} />
+        ))}
+        {/* Flights, accommodation, food – after day-by-day plan */}
         <div className="space-y-4 p-5 sm:p-6">
           <BookingLinksBlock
             title="Flights"
@@ -207,9 +210,6 @@ export function ItineraryCard({ data, className }: ItineraryCardProps) {
             links={booking.food}
           />
         </div>
-        {validDays.map((day) => (
-          <DaySection key={day.dayNumber} day={day} />
-        ))}
       </CardContent>
     </Card>
   );

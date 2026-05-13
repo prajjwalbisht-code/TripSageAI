@@ -1,5 +1,5 @@
 /**
- * @fileoverview Calendar-ready planning – set trip dates, attach itinerary, preview and export to .ics.
+ * @fileoverview Calendar-ready planning – set trip dates, attach itinerary, preview, export PDF, sync to Google.
  */
 
 "use client";
@@ -7,7 +7,6 @@
 import {
   CalendarIcon,
   CloudIcon,
-  DownloadIcon,
   FileJsonIcon,
   FileTextIcon,
   Loader2Icon,
@@ -20,7 +19,6 @@ import type {
   ItineraryDay,
   ItineraryJson,
 } from "@/components/ai-elements/itinerary-card";
-import { CalendarConnectClient } from "@/components/calendar/calendar-connect-client";
 import { MarketingContainer } from "@/components/marketing/marketing-container";
 import { Button } from "@/components/ui/button";
 import {
@@ -30,14 +28,6 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { MAIN_CONTENT_ID } from "@/lib/a11y/landmarks";
@@ -45,6 +35,8 @@ import { itineraryToCalendarEvents } from "@/lib/calendar/itinerary-to-events";
 import { DateUtils } from "@/lib/dates/unified-date-utils";
 import { getLastGeneration } from "@/lib/generations/actions";
 import { ROUTES } from "@/lib/routes";
+import { useSupabaseRequired } from "@/lib/supabase";
+import { getClientOrigin } from "@/lib/url/client-origin";
 import { cn } from "@/lib/utils";
 
 function parseItineraryJson(raw: string): ItineraryJson | null {
@@ -74,6 +66,7 @@ function formatDayDate(tripStartIso: string, dayNumber: number): string {
 }
 
 export default function CalendarPlanPage() {
+  const supabase = useSupabaseRequired();
   const [tripStartIso, setTripStartIso] = useState(() => {
     const d = new Date();
     d.setDate(d.getDate() + 1);
@@ -83,7 +76,6 @@ export default function CalendarPlanPage() {
   const [exportError, setExportError] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [isSyncingToGoogle, setIsSyncingToGoogle] = useState(false);
-  const [googleNotRegisteredOpen, setGoogleNotRegisteredOpen] = useState(false);
   const [syncSuccessMessage, setSyncSuccessMessage] = useState<string | null>(null);
   const [isLoadingLast, setIsLoadingLast] = useState(false);
 
@@ -103,47 +95,6 @@ export default function CalendarPlanPage() {
   const days = itinerary?.days ?? [];
   const validDays = days.filter((d): d is ItineraryDay => Boolean(d?.dayNumber));
   const canExport = tripStartIso && validDays.length > 0;
-
-  const handleExport = useCallback(async () => {
-    if (!canExport || !itinerary) return;
-    setIsExporting(true);
-    setExportError(null);
-    try {
-      const events = itineraryToCalendarEvents(itinerary, tripStartIso);
-      const calendarName = `${itinerary.destination?.trim() || "Trip"} – TripSage`;
-      const res = await fetch("/api/calendar/ics/export", {
-        body: JSON.stringify({
-          calendarName,
-          events,
-        }),
-        headers: { "Content-Type": "application/json" },
-        method: "POST",
-      });
-      if (!res.ok) {
-        const errBody = await res.text();
-        let msg = `Export failed (${res.status})`;
-        try {
-          const j = JSON.parse(errBody) as { reason?: string };
-          if (j.reason) msg = j.reason;
-        } catch {
-          if (errBody) msg = errBody.slice(0, 120);
-        }
-        setExportError(msg);
-        return;
-      }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${calendarName.replace(/[^a-z0-9]+/gi, "_")}.ics`;
-      a.click();
-      URL.revokeObjectURL(url);
-    } catch (e) {
-      setExportError(e instanceof Error ? e.message : "Export failed");
-    } finally {
-      setIsExporting(false);
-    }
-  }, [canExport, itinerary, tripStartIso]);
 
   const handleExportPdf = useCallback(async () => {
     if (!canExport || !itinerary) return;
@@ -191,8 +142,17 @@ export default function CalendarPlanPage() {
     try {
       const events = itineraryToCalendarEvents(itinerary, tripStartIso);
       const calendarName = `${itinerary.destination?.trim() || "Trip"} – TripSage`;
+      await supabase.auth.refreshSession();
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      const googleProviderAccessToken = session?.provider_token;
       const res = await fetch("/api/calendar/google/sync", {
-        body: JSON.stringify({ calendarName, events }),
+        body: JSON.stringify({
+          calendarName,
+          events,
+          ...(googleProviderAccessToken ? { googleProviderAccessToken } : {}),
+        }),
         headers: { "Content-Type": "application/json" },
         method: "POST",
       });
@@ -202,8 +162,25 @@ export default function CalendarPlanPage() {
         synced?: number;
         detail?: string;
       };
-      if (res.status === 403 && body.reason) {
-        setGoogleNotRegisteredOpen(true);
+      if (res.status === 403 && body.error === "google_token_required") {
+        const redirectUrl = getClientOrigin();
+        const next = encodeURIComponent(ROUTES.userCalendarPlan);
+        const { error: oauthError } = await supabase.auth.signInWithOAuth({
+          options: {
+            queryParams: {
+              access_type: "offline",
+              prompt: "consent",
+            },
+            redirectTo: `${redirectUrl}/auth/callback?next=${next}`,
+            scopes: "https://www.googleapis.com/auth/calendar.events",
+          },
+          provider: "google",
+        });
+        if (oauthError) {
+          setExportError(
+            oauthError.message || "Could not start Google Calendar authorization."
+          );
+        }
         return;
       }
       if (res.status === 401 && body.reason) {
@@ -224,7 +201,7 @@ export default function CalendarPlanPage() {
     } finally {
       setIsSyncingToGoogle(false);
     }
-  }, [canExport, itinerary, tripStartIso]);
+  }, [canExport, itinerary, supabase, tripStartIso]);
 
   return (
     <main id={MAIN_CONTENT_ID} className="flex min-h-[60vh] flex-col" tabIndex={-1}>
@@ -243,8 +220,8 @@ export default function CalendarPlanPage() {
             <Link href={ROUTES.userItinerary} className="underline hover:no-underline">
               Itinerary builder
             </Link>
-            . Preview your dated schedule and export to .ics for Google Calendar, Apple
-            Calendar, or Outlook.
+            . Preview your dated schedule, export a PDF, or sync events to your Google
+            Calendar (requires Google sign-in with calendar access).
           </p>
         </header>
 
@@ -321,14 +298,6 @@ export default function CalendarPlanPage() {
             </Card>
 
             <div className="flex flex-wrap items-center gap-3">
-              <Button disabled={!canExport || isExporting} onClick={handleExport}>
-                {isExporting ? (
-                  <Loader2Icon className="size-4 animate-spin" />
-                ) : (
-                  <DownloadIcon className="size-4" />
-                )}
-                Export .ics
-              </Button>
               <Button
                 variant="outline"
                 disabled={!canExport || isExporting}
@@ -421,34 +390,6 @@ export default function CalendarPlanPage() {
           </div>
         </div>
       </MarketingContainer>
-
-      <Dialog open={googleNotRegisteredOpen} onOpenChange={setGoogleNotRegisteredOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Connect Google Calendar</DialogTitle>
-            <DialogDescription>
-              Sign in with Google to grant calendar access. You’ll return here and can
-              sync your events right away.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="py-2">
-            <CalendarConnectClient compact redirectNextPath={ROUTES.userCalendarPlan} />
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setGoogleNotRegisteredOpen(false)}>
-              Close
-            </Button>
-            <Button asChild>
-              <Link
-                href={ROUTES.login}
-                onClick={() => setGoogleNotRegisteredOpen(false)}
-              >
-                Go to Log in
-              </Link>
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </main>
   );
 }

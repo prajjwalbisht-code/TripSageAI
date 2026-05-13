@@ -4,7 +4,16 @@
 
 import "server-only";
 
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { User } from "@supabase/supabase-js";
 import { createServerSupabase } from "@/lib/supabase/server";
+import {
+  GOOGLE_CALENDAR_BRIDGE_COOKIE,
+  unsealGoogleCalendarBridgePayload,
+} from "./google-token-bridge-cookie";
+
+/** Request-scoped Google access token for calendar API calls (set during sync after resolve). */
+const googleCalendarAccessAls = new AsyncLocalStorage<string>();
 
 type ServerSupabase = Awaited<ReturnType<typeof createServerSupabase>>;
 type GetUserResult = Awaited<ReturnType<ServerSupabase["auth"]["getUser"]>>;
@@ -21,12 +30,16 @@ type GetUserWithSessionResult = {
 };
 
 /**
- * Error thrown when Google OAuth token is not available.
+ * Error thrown when Google OAuth token is not available or cannot be used.
  */
 export class GoogleTokenError extends Error {
-  constructor(message: string) {
+  /** 403: reconnect OAuth; 400: client-sent token failed verification. */
+  readonly httpStatus: 400 | 403;
+
+  constructor(message: string, httpStatus: 400 | 403 = 403) {
     super(message);
     this.name = "GoogleTokenError";
+    this.httpStatus = httpStatus;
   }
 }
 
@@ -90,47 +103,124 @@ async function getUserWithSession(): Promise<GetUserWithSessionResult> {
 }
 
 /**
- * Get Google OAuth provider token from Supabase session.
- *
- * Retrieves the Google provider token from the current user's Supabase session.
- * The token is stored in session.provider_token when the user authenticates
- * via Google OAuth.
+ * Run `fn` with a fixed Google access token for nested `getGoogleProviderToken()` calls
+ * (avoids re-reading Supabase session for each Calendar API request).
+ */
+export function runWithGoogleCalendarAccessToken<T>(
+  accessToken: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  return googleCalendarAccessAls.run(accessToken, fn);
+}
+
+async function extractGoogleProviderTokenFromSession(
+  supabase: ServerSupabase,
+  session: NonNullable<SupabaseSession>
+): Promise<string | null> {
+  if (session.provider_token) {
+    return session.provider_token;
+  }
+  const {
+    data: { session: refreshedSession },
+    error: refreshError,
+  } = await supabase.auth.refreshSession();
+  if (refreshError || !refreshedSession) {
+    return null;
+  }
+  return refreshedSession.provider_token ?? null;
+}
+
+async function assertGoogleAccessTokenMatchesUser(
+  user: User,
+  accessToken: string
+): Promise<void> {
+  const res = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) {
+    throw new GoogleTokenError(
+      "Could not validate Google token. Sign in with Google again and reconnect Calendar.",
+      400
+    );
+  }
+  const googleProfile = (await res.json()) as { sub?: string; email?: string };
+  const googleIdentity = user.identities?.find((id) => id.provider === "google");
+  let linkedSub: string | undefined;
+  if (
+    googleIdentity?.identity_data &&
+    typeof googleIdentity.identity_data === "object" &&
+    googleIdentity.identity_data !== null &&
+    "sub" in googleIdentity.identity_data
+  ) {
+    const s = (googleIdentity.identity_data as { sub?: unknown }).sub;
+    if (typeof s === "string" && s.length > 0) {
+      linkedSub = s;
+    }
+  }
+  if (linkedSub && googleProfile.sub && linkedSub === googleProfile.sub) {
+    return;
+  }
+  const sessionEmail = user.email?.trim().toLowerCase();
+  const googleEmail = googleProfile.email?.trim().toLowerCase();
+  if (sessionEmail && googleEmail && sessionEmail === googleEmail) {
+    return;
+  }
+  throw new GoogleTokenError(
+    "Google token does not match your TripSage account. Use the same Google account you connected.",
+    400
+  );
+}
+
+/**
+ * Resolve a Google Calendar access token: prefer Supabase session, then optional
+ * client-supplied token (verified to belong to the signed-in user). Use this for
+ * sync when SSR cookies omit `provider_token` but the browser session still has it.
+ */
+export async function resolveGoogleCalendarAccessToken(
+  bodyFallbackToken: string | null | undefined
+): Promise<string> {
+  const { supabase, session, error } = await getUserWithSession();
+
+  if (error || !session) {
+    throw new GoogleTokenError("No active session found", 401);
+  }
+
+  const fromSession = await extractGoogleProviderTokenFromSession(supabase, session);
+  if (fromSession) {
+    return fromSession;
+  }
+
+  const { cookies } = await import("next/headers");
+  const cookieStore = await cookies();
+  const bridged = unsealGoogleCalendarBridgePayload(
+    cookieStore.get(GOOGLE_CALENDAR_BRIDGE_COOKIE)?.value,
+    session.user.id
+  );
+  if (bridged) {
+    return bridged;
+  }
+
+  const trimmed = bodyFallbackToken?.trim();
+  if (trimmed) {
+    await assertGoogleAccessTokenMatchesUser(session.user, trimmed);
+    return trimmed;
+  }
+
+  throw new GoogleTokenError(buildReconnectMessage(session.user));
+}
+
+/**
+ * Get Google OAuth provider token from Supabase session (or from request-scoped override).
  *
  * @returns Promise resolving to Google OAuth access token
  * @throws GoogleTokenError if token is not available or user is not authenticated
  */
 export async function getGoogleProviderToken(): Promise<string> {
-  const { supabase, session, error } = await getUserWithSession();
-
-  if (error || !session) {
-    throw new GoogleTokenError("No active session found");
+  const cached = googleCalendarAccessAls.getStore();
+  if (cached) {
+    return cached;
   }
-
-  // Check if provider_token exists in session
-  // Supabase stores provider tokens in session.provider_token for OAuth providers
-  const providerToken = session.provider_token ?? null;
-
-  if (!providerToken) {
-    // Attempt to refresh session in case token expired
-    const {
-      data: { session: refreshedSession },
-      error: refreshError,
-    } = await supabase.auth.refreshSession();
-
-    if (refreshError || !refreshedSession) {
-      throw new GoogleTokenError(buildReconnectMessage(session.user));
-    }
-
-    const refreshedProviderToken = refreshedSession.provider_token ?? null;
-
-    if (!refreshedProviderToken) {
-      throw new GoogleTokenError(buildReconnectMessage(session.user));
-    }
-
-    return refreshedProviderToken;
-  }
-
-  return providerToken;
+  return resolveGoogleCalendarAccessToken(undefined);
 }
 
 /**

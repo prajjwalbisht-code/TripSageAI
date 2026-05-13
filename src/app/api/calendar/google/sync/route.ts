@@ -75,83 +75,92 @@ export const POST = withApiGuards({
     const { createServerLogger } = await import("@/lib/telemetry/logger");
     const log = createServerLogger("api.calendar.google.sync");
 
+    const { resolveGoogleCalendarAccessToken, runWithGoogleCalendarAccessToken } =
+      await import("@/lib/calendar/auth");
+
+    let accessToken: string;
     try {
-      // Ensure Google provider token exists (user must have signed in with Google)
-      const { getGoogleProviderToken } = await import("@/lib/calendar/auth");
-      await getGoogleProviderToken();
+      accessToken = await resolveGoogleCalendarAccessToken(
+        validated.googleProviderAccessToken
+      );
     } catch (error) {
       if (error instanceof GoogleTokenError) {
         return errorResponse({
-          error: "google_token_required",
+          error:
+            error.httpStatus === 401
+              ? "authentication_required"
+              : "google_token_required",
           reason: error.message,
-          status: 403,
+          status: error.httpStatus,
         });
       }
       throw error;
     }
 
-    const events = validated.events;
-    let synced = 0;
+    return runWithGoogleCalendarAccessToken(accessToken, async () => {
+      const events = validated.events;
+      let synced = 0;
 
-    for (const event of events) {
-      const payload = toCreateEventRequest(event);
-      if (!payload) {
-        log.warn("Skipping event with invalid start/end date", {
-          summary: event.summary,
-        });
-        return errorResponse({
-          error: "invalid_event",
-          extras: { synced },
-          reason: `Event "${event.summary}" has no valid start or end date. Use date (YYYY-MM-DD) or dateTime (ISO).`,
-          status: 400,
-        });
+      for (const event of events) {
+        const payload = toCreateEventRequest(event);
+        if (!payload) {
+          log.warn("Skipping event with invalid start/end date", {
+            summary: event.summary,
+          });
+          return errorResponse({
+            error: "invalid_event",
+            extras: { synced },
+            reason: `Event "${event.summary}" has no valid start or end date. Use date (YYYY-MM-DD) or dateTime (ISO).`,
+            status: 400,
+          });
+        }
+
+        try {
+          await createEvent(payload, "primary");
+          synced += 1;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const isGoogleApiError = err instanceof GoogleCalendarApiError;
+          const statusCode = isGoogleApiError ? err.statusCode : undefined;
+          log.error("Failed to create event in Google Calendar", {
+            error: message,
+            statusCode,
+            summary: event.summary,
+            ...(process.env.NODE_ENV === "development" &&
+              isGoogleApiError &&
+              err.response != null && { response: err.response }),
+          });
+
+          const status =
+            statusCode === 401
+              ? 401
+              : statusCode === 403
+                ? 403
+                : statusCode === 400
+                  ? 400
+                  : 502;
+          const reason =
+            statusCode === 403
+              ? "Calendar access not granted. Please sign in with Google and allow calendar access."
+              : statusCode === 401
+                ? "Google sign-in expired. Please sign in again with Google."
+                : statusCode === 400
+                  ? "Invalid event data sent to Google Calendar. Check dates and format."
+                  : "Failed to add some events to Google Calendar. Please try again.";
+
+          return errorResponse({
+            error: "calendar_sync_failed",
+            extras: {
+              synced,
+              ...(process.env.NODE_ENV === "development" && { detail: message }),
+            },
+            reason,
+            status,
+          });
+        }
       }
 
-      try {
-        await createEvent(payload, "primary");
-        synced += 1;
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        const isGoogleApiError = err instanceof GoogleCalendarApiError;
-        const statusCode = isGoogleApiError ? err.statusCode : undefined;
-        log.error("Failed to create event in Google Calendar", {
-          error: message,
-          statusCode,
-          summary: event.summary,
-          ...(process.env.NODE_ENV === "development" &&
-            isGoogleApiError &&
-            err.response != null && { response: err.response }),
-        });
-
-        const status =
-          statusCode === 401
-            ? 401
-            : statusCode === 403
-              ? 403
-              : statusCode === 400
-                ? 400
-                : 502;
-        const reason =
-          statusCode === 403
-            ? "Calendar access not granted. Please sign in with Google and allow calendar access."
-            : statusCode === 401
-              ? "Google sign-in expired. Please sign in again with Google."
-              : statusCode === 400
-                ? "Invalid event data sent to Google Calendar. Check dates and format."
-                : "Failed to add some events to Google Calendar. Please try again.";
-
-        return errorResponse({
-          error: "calendar_sync_failed",
-          extras: {
-            synced,
-            ...(process.env.NODE_ENV === "development" && { detail: message }),
-          },
-          reason,
-          status,
-        });
-      }
-    }
-
-    return NextResponse.json({ synced }, { status: 200 });
+      return NextResponse.json({ synced }, { status: 200 });
+    });
   }
 );

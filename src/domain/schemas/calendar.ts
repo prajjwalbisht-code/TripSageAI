@@ -349,6 +349,8 @@ export const icsExportRequestSchema = z.object({
     .array(calendarEventSchema)
     .min(1, { error: "At least one event is required" }),
   timezone: z.string().optional(),
+  /** When the server cookie session omits `provider_token`, the client may send the same token from `getSession()` after Google OAuth. Verified server-side against the signed-in user. */
+  googleProviderAccessToken: z.string().min(1).max(8192).optional(),
 });
 
 /** TypeScript type for ICS export requests. */

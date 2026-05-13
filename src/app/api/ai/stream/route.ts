@@ -38,9 +38,9 @@ const STREAM_BODY_SCHEMA = z.strictObject({
     .transform((value) => (value.length ? value : "Hello from AI SDK v6")),
 });
 
-// Allow streaming responses up to 30 seconds
+// Long JSON responses need headroom; itinerary uses duration-scoped output caps client-side.
 /** Maximum duration (seconds) to allow for streaming responses. */
-export const maxDuration = 30;
+export const maxDuration = 120;
 const STREAM_TIMEOUT_SECONDS = Math.max(5, maxDuration - 5);
 
 /**

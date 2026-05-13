@@ -22,17 +22,13 @@ import {
 import type { FormEvent } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import Image from "next/image";
-import { ItineraryCard, type ItineraryJson } from "@/components/ai-elements/itinerary-card";
+import {
+  ItineraryCard,
+  type ItineraryJson,
+} from "@/components/ai-elements/itinerary-card";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { MAIN_CONTENT_ID } from "@/lib/a11y/landmarks";
 import { saveGeneration } from "@/lib/generations/actions";
 import { cn } from "@/lib/utils";
@@ -169,19 +165,45 @@ const ITINERARY_JSON_SCHEMA = `{
   }]
 }`;
 
-function buildItineraryPrompt(userWords: string): string {
-  return `You are a luxury travel concierge. Create a detailed day-by-day itinerary.
-CRITICAL: Respond ONLY with valid JSON.
+/** Caps output size from user-entered trip length (days) to avoid timeouts. */
+function itineraryOutputBudgetFromDays(rawDays: number): {
+  desiredMaxTokens: number;
+  maxDays: number;
+} {
+  const n = Number.isFinite(rawDays) ? Math.floor(rawDays) : 7;
+  const maxDays = Math.min(Math.max(1, n), 14);
+  let desiredMaxTokens: number;
+  if (maxDays <= 3) {
+    desiredMaxTokens = 1600;
+  } else if (maxDays <= 7) {
+    desiredMaxTokens = 2600;
+  } else {
+    desiredMaxTokens = 3200;
+  }
+  return { desiredMaxTokens, maxDays };
+}
+
+function buildItineraryPrompt(userWords: string, maxDays: number): string {
+  return `You are a luxury travel concierge. Produce ONE compact JSON itinerary (no markdown, no prose outside JSON).
+
+Rules:
+- Exactly ${maxDays} objects in "days" with dayNumber 1..${maxDays}.
+- At most 4 activities per day; title ≤70 chars; description ≤100 chars; location ≤50 chars.
+- overview ≤320 characters total.
+- At most 2 entries in flightBookingUrls; hotel.bookingUrls at most 2 short URLs.
+- Keep JSON minimal but valid; no trailing commentary.
+
 Schema: ${ITINERARY_JSON_SCHEMA}
+
 Input: ${userWords}`;
 }
 
 export default function UserItineraryPage() {
   const [input, setInput] = useState("");
-  const [duration, setDuration] = useState("7 Days Journey");
+  const [tripDays, setTripDays] = useState("7");
   const [output, setOutput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
-  const [_error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const lastSavedOutputRef = useRef<string>("");
 
   // Persist successful itinerary
@@ -216,13 +238,20 @@ export default function UserItineraryPage() {
       const trimmed = input.trim();
       if (!trimmed && !isLoading) return;
 
-      const prompt = buildItineraryPrompt(`${trimmed}, Duration: ${duration}`);
+      const parsedDays = Number.parseInt(tripDays.replace(/,/g, "").trim(), 10);
+      const { desiredMaxTokens, maxDays } = itineraryOutputBudgetFromDays(parsedDays);
+      const prompt = buildItineraryPrompt(
+        `${trimmed}, Trip length: ${maxDays} day${maxDays === 1 ? "" : "s"}`,
+        maxDays
+      );
       setIsLoading(true);
       setOutput("");
       setError(null);
+      let streamAborted = false;
+      let abortReason: string | undefined;
       try {
         const res = await fetch("/api/ai/stream", {
-          body: JSON.stringify({ desiredMaxTokens: 4096, prompt }),
+          body: JSON.stringify({ desiredMaxTokens, prompt }),
           headers: { "content-type": "application/json" },
           method: "POST",
         });
@@ -232,6 +261,35 @@ export default function UserItineraryPage() {
         const decoder = new TextDecoder();
         let buffer = "";
         let shouldStop = false;
+
+        const processEventBlock = (evt: string): boolean => {
+          for (const line of evt.split("\n")) {
+            const trimmedLine = line.trim();
+            if (!trimmedLine.startsWith("data:")) continue;
+            const data = trimmedLine.slice(5).trim();
+            if (data === "[DONE]") return true;
+            if (!data) continue;
+            try {
+              const payload = JSON.parse(data) as {
+                delta?: unknown;
+                reason?: unknown;
+                type?: string;
+              };
+              if (payload.type === "text-delta" && typeof payload.delta === "string") {
+                setOutput((p) => p + payload.delta);
+              } else if (payload.type === "abort") {
+                streamAborted = true;
+                abortReason =
+                  typeof payload.reason === "string" ? payload.reason : undefined;
+                return true;
+              }
+            } catch {
+              // Skip malformed JSON in stream chunks
+            }
+          }
+          return false;
+        };
+
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -239,28 +297,30 @@ export default function UserItineraryPage() {
           const events = buffer.split("\n\n");
           buffer = events.pop() ?? "";
           for (const evt of events) {
-            const lines = evt.split("\n");
-            for (const line of lines) {
-              const trimmedLine = line.trim();
-              if (!trimmedLine.startsWith("data:")) continue;
-              const data = trimmedLine.slice(5).trim();
-              if (data === "[DONE]") {
-                shouldStop = true;
-                break;
-              }
-              if (!data) continue;
-              try {
-                const payload = JSON.parse(data);
-                if (payload.type === "text-delta") setOutput((p) => p + payload.delta);
-              } catch {
-                // Skip malformed JSON in stream chunks
-              }
+            if (processEventBlock(evt)) {
+              shouldStop = true;
+              break;
             }
-            if (shouldStop) break;
           }
           if (shouldStop) break;
         }
-        logTelemetry("success");
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const evt of buffer.split("\n\n")) {
+            if (evt.trim() && processEventBlock(evt)) break;
+          }
+        }
+
+        if (streamAborted) {
+          setError(
+            abortReason?.includes("timeout")
+              ? "Generation timed out before the itinerary finished. Try a shorter duration or generate again."
+              : "The model stopped before completing the itinerary. Please try again."
+          );
+          logTelemetry("error", abortReason);
+        } else {
+          logTelemetry("success");
+        }
       } catch (err) {
         setError(err instanceof Error ? err.message : "Error");
         logTelemetry("error");
@@ -268,7 +328,7 @@ export default function UserItineraryPage() {
         setIsLoading(false);
       }
     },
-    [input, duration, logTelemetry, isLoading]
+    [input, tripDays, logTelemetry, isLoading]
   );
 
   return (
@@ -352,7 +412,7 @@ export default function UserItineraryPage() {
 
           <div className="relative z-10 max-w-5xl mx-auto space-y-24">
             {/* Conditional Rendering: Search vs Results */}
-            {!output && !isLoading ? (
+            {!output && !isLoading && !error ? (
               <div className="flex flex-col items-center justify-center min-h-[70vh] text-center space-y-12">
                 <div className="space-y-6">
                   <h1 className="text-4xl lg:text-5xl font-light tracking-tight text-white">
@@ -390,38 +450,32 @@ export default function UserItineraryPage() {
                     </div>
                     <div className="md:col-span-5 space-y-4 text-left">
                       <label
-                        htmlFor="duration-select"
+                        htmlFor="trip-days-input"
                         className="text-[11px] font-mono text-primary/80 uppercase tracking-[0.3em] block ml-1"
                       >
-                        Duration
+                        Trip length (days)
                       </label>
                       <div className="relative group">
                         <div className="absolute inset-y-0 left-4 flex items-center pointer-events-none z-10">
                           <CalendarIcon className="size-5 text-on-surface-variant group-focus-within:text-primary transition-colors" />
                         </div>
-                        <Select value={duration} onValueChange={setDuration}>
-                          <SelectTrigger
-                            id="duration-select"
-                            className="bg-white/5 border border-white/10 hover:border-white/20 focus:ring-0 focus:border-primary/50 rounded-2xl h-14 pl-12 text-lg text-on-surface shadow-none w-full text-left transition-all"
-                          >
-                            <SelectValue placeholder="Select duration" />
-                          </SelectTrigger>
-                          <SelectContent className="bg-surface-container border-white/10 text-on-surface">
-                            <SelectItem value="Weekend Getaway">
-                              Weekend Getaway
-                            </SelectItem>
-                            <SelectItem value="7 Days Journey">
-                              7 Days Journey
-                            </SelectItem>
-                            <SelectItem value="Fortnight Discovery">
-                              Fortnight Discovery
-                            </SelectItem>
-                            <SelectItem value="Extended Stay (14+)">
-                              Extended Stay (14+)
-                            </SelectItem>
-                          </SelectContent>
-                        </Select>
+                        <Input
+                          id="trip-days-input"
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          max={14}
+                          step={1}
+                          className="bg-white/5 border border-white/10 hover:border-white/20 focus:border-primary/50 focus:ring-0 rounded-2xl h-14 pl-12 pr-4 text-lg placeholder:text-on-surface-variant/40 transition-all w-full [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                          placeholder="e.g. 7"
+                          value={tripDays}
+                          onChange={(e) => setTripDays(e.target.value)}
+                        />
                       </div>
+                      <p className="text-[11px] text-on-surface-variant/70 ml-1">
+                        1–14 days (longer trips are capped at 14 for reliable
+                        generation).
+                      </p>
                     </div>
                   </div>
                   <div className="mt-16 flex justify-center">
@@ -480,12 +534,17 @@ export default function UserItineraryPage() {
                         <CompassIcon className="size-12 mx-auto text-primary opacity-50" />
                         <h3 className="text-2xl font-headline-lg">Analysis Result</h3>
                         <p className="text-on-surface-variant max-w-md mx-auto">
-                          {parsed.kind === "notTravelRelated"
-                            ? parsed.message
-                            : "Something went wrong. Please try a different destination."}
+                          {error
+                            ? error
+                            : parsed.kind === "notTravelRelated"
+                              ? parsed.message
+                              : "Something went wrong. Please try a different destination."}
                         </p>
                         <Button
-                          onClick={() => setOutput("")}
+                          onClick={() => {
+                            setOutput("");
+                            setError(null);
+                          }}
                           variant="link"
                           className="text-primary"
                         >

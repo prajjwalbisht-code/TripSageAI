@@ -26,10 +26,30 @@ export async function GET(request: NextRequest) {
 
   if (code) {
     const supabase = await createServerSupabase();
-    const { error } = await supabase.auth.exchangeCodeForSession(code);
+    const { data, error } = await supabase.auth.exchangeCodeForSession(code);
     if (!error) {
       const redirectUrl = resolveServerRedirectUrl(request, nextParam);
-      return NextResponse.redirect(redirectUrl);
+      const response = NextResponse.redirect(redirectUrl);
+      const session = data?.session;
+      if (session) {
+        const userId = session.user?.id;
+        const providerToken = session.provider_token;
+        if (userId && providerToken) {
+          const { sealGoogleCalendarBridgePayload, GOOGLE_CALENDAR_BRIDGE_COOKIE } =
+            await import("@/lib/calendar/google-token-bridge-cookie");
+          const sealed = sealGoogleCalendarBridgePayload(userId, providerToken);
+          if (sealed) {
+            response.cookies.set(GOOGLE_CALENDAR_BRIDGE_COOKIE, sealed, {
+              httpOnly: true,
+              maxAge: 55 * 60,
+              path: "/",
+              sameSite: "lax",
+              secure: process.env.NODE_ENV === "production",
+            });
+          }
+        }
+      }
+      return response;
     }
   }
 
